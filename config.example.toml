@@ -38,7 +38,7 @@ warmup_s = 30              # let background models learn before alerting
 [zones.arrival]
 title = "Car pulling in"
 message = "Movement in the lot by your spots"
-polygon = [[0.30, 0.55], [0.95, 0.55], [0.95, 0.95], [0.30, 0.95]]
+polygon = [[0.13, 0.55], [0.99, 0.55], [0.99, 0.86], [0.70, 0.88], [0.40, 0.88], [0.10, 0.86]]
 mode = "motion"
 min_area = 0.06            # fraction of the zone that must change (car-sized, not a cat)
 max_area = 0.85            # above this it's probably a lighting jump, ignore
@@ -56,7 +56,7 @@ process_width = 320        # downscale wide zones for speed
 [zones.mailbox]
 title = "Mail's here"
 message = "Something's been at the mailboxes for 3+ minutes"
-polygon = [[0.62, 0.38], [0.72, 0.38], [0.72, 0.46], [0.62, 0.46]]
+polygon = [[0.86, 0.39], [0.99, 0.39], [0.99, 0.50], [0.86, 0.50]]
 mode = "presence"          # tracks things that STOP, not just things that move
 min_area = 0.05
 max_area = 0.90
