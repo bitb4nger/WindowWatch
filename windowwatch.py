@@ -37,7 +37,9 @@ class PiCameraSource:
         config = self.cam.create_video_configuration(
             main={"size": (w, h), "format": "RGB888"},  # BGR order in memory -> OpenCV-ready
             transform=Transform(hflip=flip, vflip=flip),
-            controls={"FrameRate": float(cam_cfg.get("fps", 4))},
+            # Frame duration set explicitly: FrameRate alone left libcamera at
+            # 33 ms frames, which would also cap night exposure at 33 ms.
+            controls={"FrameDurationLimits": (int(1e6 / float(cam_cfg.get("fps", 4))),) * 2},
         )
         self.cam.configure(config)
         self.cam.start()
@@ -76,6 +78,7 @@ class PiCameraSource:
         roi = frame[int(y0 * h):int(y1 * h):4, int(x0 * w):int(x1 * w):4]  # sparse sample
         mean = float(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY).mean())
         if abs(mean - a["target"]) < 8:
+            log.debug("AE: mean=%.0f ok (shutter=%dus gain=%.2f)", mean, a["exp"], a["gain"])
             return
         ratio = min(1.15, max(0.87, a["target"] / max(mean, 1.0)))  # <=15% per step
         total = a["exp"] * a["gain"] * ratio
@@ -325,8 +328,10 @@ def main():
     ap.add_argument("--no-notify", action="store_true", help="detect and save, but don't send")
     args = ap.parse_args()
 
-    logging.basicConfig(level=logging.DEBUG if args.debug else logging.INFO,
-                        format="%(asctime)s %(levelname)s %(message)s")
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if args.debug:
+        log.setLevel(logging.DEBUG)  # only our own debug lines, not picamera2's
+    logging.getLogger("picamera2").setLevel(logging.WARNING)
     cfg = tomllib.loads(Path(args.config).read_text())
     cam_cfg = cfg.get("camera", {})
     fps = float(cam_cfg.get("fps", 4))
