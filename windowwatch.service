@@ -1,0 +1,15 @@
+[Unit]
+Description=WindowWatch camera alerts
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__DIR__
+ExecStart=/usr/bin/python3 __DIR__/windowwatch.py -c __DIR__/config.toml
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

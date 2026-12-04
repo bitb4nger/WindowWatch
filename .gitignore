@@ -1,0 +1,4 @@
+config.toml
+snapshots/
+*.jpg
+__pycache__/

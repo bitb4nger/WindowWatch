@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WindowWatch zone editor</title>
+<style>
+  :root { --bg:#14161a; --panel:#1e2127; --fg:#e6e6e6; --muted:#9aa0a8; --accent:#ffb000; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.4 system-ui, sans-serif; background:var(--bg); color:var(--fg); }
+  header { padding:12px 16px; background:var(--panel); display:flex; gap:12px; flex-wrap:wrap; align-items:center; }
+  header h1 { font-size:16px; margin:0 12px 0 0; }
+  button, select, input[type=text] { background:#2a2e36; color:var(--fg); border:1px solid #3a3f49; border-radius:6px; padding:6px 10px; font:inherit; }
+  button:hover { border-color:var(--accent); }
+  button.primary { background:var(--accent); color:#111; border-color:var(--accent); font-weight:600; }
+  main { display:grid; grid-template-columns: 1fr 360px; gap:16px; padding:16px; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  #wrap { position:relative; background:#000; min-height:200px; display:flex; align-items:center; justify-content:center; border-radius:8px; overflow:hidden; }
+  #wrap .hint { color:var(--muted); padding:40px; text-align:center; }
+  canvas { max-width:100%; height:auto; display:block; cursor:crosshair; touch-action:none; }
+  aside { background:var(--panel); border-radius:8px; padding:12px; }
+  aside h2 { font-size:14px; margin:0 0 8px; color:var(--muted); text-transform:uppercase; letter-spacing:.05em; }
+  .zone { display:flex; align-items:center; gap:8px; padding:6px; border-radius:6px; cursor:pointer; }
+  .zone.sel { background:#2a2e36; }
+  .swatch { width:12px; height:12px; border-radius:3px; flex:none; }
+  .zone .n { flex:1; }
+  textarea { width:100%; height:220px; background:#0e1013; color:#cfe; border:1px solid #3a3f49; border-radius:6px; font:12px/1.4 ui-monospace, monospace; padding:8px; }
+  .row { display:flex; gap:8px; margin:8px 0; flex-wrap:wrap; }
+  p.small { color:var(--muted); font-size:12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>WindowWatch zones</h1>
+  <label><input type="file" id="file" accept="image/*" hidden><button onclick="file.click()">Load test.jpg</button></label>
+  <button id="undo">Undo point</button>
+  <button id="clear">Clear zone</button>
+</header>
+<main>
+  <div id="wrap"><div class="hint">Load the <code>test.jpg</code> you took on the Pi, then click to place polygon points for the selected zone.<br>Drag a point to move it. Right-click a point to delete it.</div></div>
+  <aside>
+    <h2>Zones</h2>
+    <div id="zones"></div>
+    <div class="row">
+      <input type="text" id="newname" placeholder="new zone name" style="flex:1">
+      <button id="add">Add</button>
+    </div>
+    <h2 style="margin-top:16px">Polygons for config.toml</h2>
+    <textarea id="out" readonly></textarea>
+    <div class="row"><button class="primary" id="copy">Copy</button></div>
+    <p class="small">Paste each <code>polygon = ...</code> line over the matching one in <code>config.toml</code>. Coordinates are 0–1, so they work at any camera resolution.</p>
+  </aside>
+</main>
+<script>
+const COLORS = ["#ffb000", "#3fb6ff", "#ff5c8a", "#7ddc6b", "#c78bff", "#ff8a3d"];
+const zones = [{ name: "arrival", pts: [] }, { name: "mailbox", pts: [] }];
+let sel = 0, img = null, canvas = null, ctx = null, drag = null;
+
+const $ = id => document.getElementById(id);
+
+function renderList() {
+  $("zones").innerHTML = "";
+  zones.forEach((z, i) => {
+    const d = document.createElement("div");
+    d.className = "zone" + (i === sel ? " sel" : "");
+    d.innerHTML = `<span class="swatch" style="background:${COLORS[i % COLORS.length]}"></span><span class="n">${z.name}</span><span class="small" style="color:var(--muted)">${z.pts.length} pts</span>`;
+    d.onclick = () => { sel = i; renderList(); draw(); };
+    $("zones").appendChild(d);
+  });
+  renderOut();
+}
+
+function renderOut() {
+  $("out").value = zones.filter(z => z.pts.length >= 3).map(z =>
+    `# [zones.${z.name}]\npolygon = [${z.pts.map(p => `[${p[0].toFixed(3)}, ${p[1].toFixed(3)}]`).join(", ")}]`
+  ).join("\n\n") || "# draw at least 3 points per zone";
+}
+
+function draw() {
+  if (!ctx) return;
+  ctx.drawImage(img, 0, 0);
+  const W = canvas.width, H = canvas.height, r = Math.max(5, W / 250);
+  zones.forEach((z, i) => {
+    if (!z.pts.length) return;
+    const c = COLORS[i % COLORS.length];
+    ctx.lineWidth = Math.max(2, W / 500);
+    ctx.strokeStyle = c;
+    ctx.fillStyle = c + "33";
+    ctx.beginPath();
+    z.pts.forEach(([x, y], k) => k ? ctx.lineTo(x * W, y * H) : ctx.moveTo(x * W, y * H));
+    if (z.pts.length > 2) { ctx.closePath(); ctx.fill(); }
+    ctx.stroke();
+    z.pts.forEach(([x, y]) => {
+      ctx.beginPath(); ctx.arc(x * W, y * H, i === sel ? r : r * 0.6, 0, 7);
+      ctx.fillStyle = c; ctx.fill();
+    });
+    ctx.font = `${Math.max(14, W / 60)}px system-ui`;
+    ctx.fillStyle = c;
+    ctx.fillText(z.name, z.pts[0][0] * W + r * 1.5, z.pts[0][1] * H - r);
+  });
+}
+
+function pos(e) {
+  const b = canvas.getBoundingClientRect();
+  return [(e.clientX - b.left) / b.width, (e.clientY - b.top) / b.height];
+}
+
+function hit(p) {
+  const b = canvas.getBoundingClientRect(), tol = 12 / b.width;
+  const pts = zones[sel].pts;
+  for (let k = 0; k < pts.length; k++)
+    if (Math.hypot(pts[k][0] - p[0], (pts[k][1] - p[1]) * b.height / b.width) < tol) return k;
+  return -1;
+}
+
+$("file").onchange = e => {
+  const f = e.target.files[0]; if (!f) return;
+  const url = URL.createObjectURL(f);
+  img = new Image();
+  img.onload = () => {
+    $("wrap").innerHTML = "";
+    canvas = document.createElement("canvas");
+    canvas.width = img.naturalWidth; canvas.height = img.naturalHeight;
+    ctx = canvas.getContext("2d");
+    $("wrap").appendChild(canvas);
+    canvas.addEventListener("pointerdown", ev => {
+      if (ev.button === 2) return;
+      const p = pos(ev), k = hit(p);
+      if (k >= 0) { drag = k; canvas.setPointerCapture(ev.pointerId); }
+      else { zones[sel].pts.push(p); renderList(); draw(); }
+    });
+    canvas.addEventListener("pointermove", ev => {
+      if (drag === null) return;
+      const p = pos(ev).map(v => Math.min(1, Math.max(0, v)));
+      zones[sel].pts[drag] = p; renderOut(); draw();
+    });
+    canvas.addEventListener("pointerup", () => { drag = null; renderList(); });
+    canvas.addEventListener("contextmenu", ev => {
+      ev.preventDefault();
+      const k = hit(pos(ev));
+      if (k >= 0) { zones[sel].pts.splice(k, 1); renderList(); draw(); }
+    });
+    draw();
+  };
+  img.src = url;
+};
+
+$("undo").onclick = () => { zones[sel].pts.pop(); renderList(); draw(); };
+$("clear").onclick = () => { zones[sel].pts = []; renderList(); draw(); };
+$("add").onclick = () => {
+  const n = $("newname").value.trim().replace(/[^a-z0-9_]/gi, "_").toLowerCase();
+  if (!n || zones.some(z => z.name === n)) return;
+  zones.push({ name: n, pts: [] }); sel = zones.length - 1; $("newname").value = "";
+  renderList(); draw();
+};
+$("copy").onclick = async () => {
+  try { await navigator.clipboard.writeText($("out").value); $("copy").textContent = "Copied"; }
+  catch { $("out").select(); }
+  setTimeout(() => $("copy").textContent = "Copy", 1200);
+};
+renderList();
+</script>
+</body>
+</html>
