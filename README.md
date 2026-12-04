@@ -3,7 +3,7 @@
 Phone alerts from a Raspberry Pi Zero 2 W camera sitting in an upstairs window:
 
 - **Car pulling in**: movement in the parking aisle in front of your spots.
-- **Mail's here**: something stays at the distant mailbox cluster for 3+ minutes during delivery hours. A neighbor grabbing mail takes ~30 seconds; the carrier filling every box takes 5–15 minutes, so dwell time tells them apart.
+- **Mail's here**: something stays at the distant mailbox cluster for 40+ seconds during delivery hours. A neighbor grabbing mail takes ~30 seconds; the carrier filling every box takes longer, so dwell time tells them apart.
 
 Each alert comes with a snapshot (mailbox alerts include a zoomed inset) via [ntfy](https://ntfy.sh). No accounts or cloud services are needed.
 

@@ -50,18 +50,18 @@ sensitivity = 25           # lower = more sensitive
 process_width = 320        # downscale wide zones for speed
 
 # --- Mail: the cluster box in the distance ---------------------------------
-# A neighbor grabbing mail is there ~30 s. The carrier parks and fills boxes
-# for 5-15 min. So: alert only if the zone stays occupied for 3+ minutes
+# Residents pull up and leave quickly; the carrier parks and fills boxes for
+# a minute or more. So: alert if the zone stays occupied for 40+ seconds
 # during delivery hours.
 [zones.mailbox]
 title = "Mail's here"
-message = "Something's been at the mailboxes for 3+ minutes"
+message = "Something's been at the mailboxes for 40+ seconds"
 polygon = [[0.86, 0.39], [0.99, 0.39], [0.99, 0.50], [0.86, 0.50]]
 mode = "presence"          # tracks things that STOP, not just things that move
 min_area = 0.05
 max_area = 0.90
-trigger_s = 180            # dwell time
-gap_s = 30                 # carrier walking around the truck shouldn't reset the clock
+trigger_s = 40             # dwell time
+gap_s = 10                 # brief dropouts (carrier walking around the truck) forgiven
 history_s = 900            # a parked object fades into the background after ~15 min
 adapt_s = 30               # how fast the empty zone follows lighting changes
 cooldown_s = 7200          # one mail alert per 2 h
