@@ -86,3 +86,13 @@ python3 windowwatch.py --source clip.mp4 --no-notify --debug
 | `config.example.toml` | Commented config template (`config.toml` is git-ignored because it holds your topic) |
 | `tools/zones.html` | Browser zone editor |
 | `install.sh` / `windowwatch.service` | Dependencies + systemd service |
+
+## Exposure
+
+Some OV5647 modules' built-in auto-exposure blows the picture out to almost pure white. By default (`exposure = "software"`) WindowWatch turns it off and sets the shutter and gain itself, metering the lower 60% of the frame so the sky doesn't count. It changes in small steps every couple of seconds, slow enough that the detectors don't mistake dusk for motion.
+
+For a one-off test frame with `rpicam-still`, use a fixed exposure:
+
+```
+rpicam-still -o test.jpg --width 1296 --height 972 --shutter 4000 --gain 1
+```

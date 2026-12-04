@@ -7,6 +7,17 @@ resolution = [1296, 972]   # OV5647 binned mode: full field of view, light on th
 fps = 4                    # plenty for cars and people; keeps CPU low
 rotate180 = false          # true if the camera is mounted upside down
 
+# Exposure. "software" = WindowWatch sets shutter/gain itself (some OV5647
+# modules' built-in auto-exposure blows everything out to white).
+# "camera" = use libcamera's own auto-exposure.
+exposure = "software"
+target_brightness = 100    # 0-255 average of the metered area
+meter_region = [0.0, 0.4, 1.0, 1.0]   # x0, y0, x1, y1: lower 60%, skips the sky
+start_shutter_us = 4000
+max_shutter_us = 200000    # night limit; capped below 1/fps automatically
+max_gain = 8.0
+ae_interval_s = 2
+
 [ntfy]
 server = "https://ntfy.sh"
 # ntfy.sh topics are public to anyone who guesses the name. Use something long

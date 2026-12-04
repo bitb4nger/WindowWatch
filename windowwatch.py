@@ -41,10 +41,56 @@ class PiCameraSource:
         )
         self.cam.configure(config)
         self.cam.start()
-        time.sleep(2)  # let auto-exposure settle
+
+        # Software auto-exposure. The stock AE on some OV5647 modules badly
+        # overexposes, so by default we drive shutter/gain ourselves: slow,
+        # small steps that the background models can absorb.
+        self.ae = None
+        if cam_cfg.get("exposure", "software") == "software":
+            fps = float(cam_cfg.get("fps", 4))
+            self.ae = {
+                "exp": float(cam_cfg.get("start_shutter_us", 4000)),
+                "gain": 1.0,
+                "max_exp": min(float(cam_cfg.get("max_shutter_us", 200000)), 1e6 / fps * 0.95),
+                "max_gain": float(cam_cfg.get("max_gain", 8.0)),
+                "target": float(cam_cfg.get("target_brightness", 100)),
+                "region": cam_cfg.get("meter_region", [0.0, 0.4, 1.0, 1.0]),
+                "every": max(1, int(float(cam_cfg.get("ae_interval_s", 2)) * fps)),
+                "n": 0,
+            }
+            self._apply_ae()
+        time.sleep(2)  # settle
+
+    def _apply_ae(self):
+        a = self.ae
+        self.cam.set_controls({"AeEnable": False, "ExposureTime": int(a["exp"]),
+                               "AnalogueGain": float(a["gain"])})
+
+    def _update_ae(self, frame):
+        a = self.ae
+        a["n"] += 1
+        if a["n"] % a["every"]:
+            return
+        h, w = frame.shape[:2]
+        x0, y0, x1, y1 = a["region"]
+        roi = frame[int(y0 * h):int(y1 * h):4, int(x0 * w):int(x1 * w):4]  # sparse sample
+        mean = float(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY).mean())
+        if abs(mean - a["target"]) < 8:
+            return
+        ratio = min(1.15, max(0.87, a["target"] / max(mean, 1.0)))  # <=15% per step
+        total = a["exp"] * a["gain"] * ratio
+        if total <= a["max_exp"]:
+            a["exp"], a["gain"] = max(100.0, total), 1.0
+        else:
+            a["exp"], a["gain"] = a["max_exp"], min(a["max_gain"], total / a["max_exp"])
+        self._apply_ae()
+        log.debug("AE: mean=%.0f -> shutter=%dus gain=%.2f", mean, a["exp"], a["gain"])
 
     def read(self):
-        return self.cam.capture_array("main")
+        frame = self.cam.capture_array("main")
+        if self.ae:
+            self._update_ae(frame)
+        return frame
 
     def close(self):
         self.cam.stop()
