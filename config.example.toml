@@ -29,25 +29,58 @@ priority = 4               # 1-5; 4 = high (sound + popup)
 [storage]
 dir = "~/windowwatch/snapshots"
 keep_days = 14
+save_masks = true          # also save what the detector saw (white = changed) per alert
 
 [detect]
 warmup_s = 30              # let background models learn before alerting
 
-# --- Arrivals: the parking aisle in front of your spots --------------------
-# Fires when something big moves through the zone for ~1.5 s.
-[zones.arrival]
-title = "Car pulling in"
-message = "Movement in the lot by your spots"
-polygon = [[0.13, 0.55], [0.99, 0.55], [0.99, 0.86], [0.70, 0.88], [0.40, 0.88], [0.10, 0.86]]
+# --- Arriving / leaving ----------------------------------------------------
+# Two zones along the aisle: "gate" at the end cars enter/exit the lot from,
+# "lot" in front of the spots. Neither alerts by itself (alert = false);
+# the [sequences] below fire on the ORDER they light up in:
+#   gate then lot = arriving      lot then gate = leaving
+# If yours come out backwards, swap first/then in both sequences.
+# min_area is now the largest single blob (a car is one solid blob; branch
+# shadows and rain are many small fragments), as a fraction of the zone.
+[zones.gate]
+polygon = [[0.80, 0.53], [0.99, 0.53], [0.99, 0.86], [0.80, 0.87]]
 mode = "motion"
-min_area = 0.06            # fraction of the zone that must change (car-sized, not a cat)
-max_area = 0.85            # above this it's probably a lighting jump, ignore
-trigger_s = 1.5            # must persist this long
-gap_s = 2.0                # brief dropouts forgiven
-history_s = 60             # background adapts in ~1 min (parked cars fade in)
-cooldown_s = 180
-sensitivity = 25           # lower = more sensitive
-process_width = 320        # downscale wide zones for speed
+alert = false
+min_area = 0.10
+max_area = 0.90
+trigger_s = 0.5            # cars cross this strip quickly
+gap_s = 1.5
+history_s = 60
+sensitivity = 25
+light_jump = 0.08          # zone brightness jump (sun/cloud) that means "relearn", not motion
+
+[zones.lot]
+polygon = [[0.13, 0.55], [0.74, 0.55], [0.74, 0.88], [0.40, 0.88], [0.10, 0.86]]
+mode = "motion"
+alert = false
+min_area = 0.05
+max_area = 0.85
+trigger_s = 1.0
+gap_s = 2.0
+history_s = 60
+sensitivity = 25
+light_jump = 0.08
+
+[sequences.arriving]
+first = "gate"
+then = "lot"
+within_s = 20              # max seconds between the two zones lighting up
+cooldown_s = 60
+title = "Car arriving"
+message = "A car pulled into the lot"
+
+[sequences.leaving]
+first = "lot"
+then = "gate"
+within_s = 20
+cooldown_s = 60
+title = "Car leaving"
+message = "A car pulled out of the lot"
 
 # --- Mail: the cluster box in the distance ---------------------------------
 # Residents pull up and leave quickly; the carrier parks and fills boxes for
@@ -58,6 +91,8 @@ title = "Mail's here"
 message = "Something's been at the mailboxes for 40+ seconds"
 polygon = [[0.86, 0.39], [0.99, 0.39], [0.99, 0.50], [0.86, 0.50]]
 mode = "presence"          # tracks things that STOP, not just things that move
+require_motion = true      # a dwell can only start right after something moved in
+onset_s = 10               #   (slow shadow creep never counts as an arrival)
 min_area = 0.05
 max_area = 0.90
 trigger_s = 40             # dwell time

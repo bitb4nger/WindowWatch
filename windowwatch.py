@@ -48,6 +48,7 @@ class PiCameraSource:
         # overexposes, so by default we drive shutter/gain ourselves: slow,
         # small steps that the background models can absorb.
         self.ae = None
+        self.ae_changed_at = -1e9
         if cam_cfg.get("exposure", "software") == "software":
             fps = float(cam_cfg.get("fps", 4))
             self.ae = {
@@ -87,6 +88,7 @@ class PiCameraSource:
         else:
             a["exp"], a["gain"] = a["max_exp"], min(a["max_gain"], total / a["max_exp"])
         self._apply_ae()
+        self.ae_changed_at = time.monotonic()  # zones relearn briefly after a step
         log.debug("AE: mean=%.0f -> shutter=%dus gain=%.2f", mean, a["exp"], a["gain"])
 
     def read(self):
@@ -106,7 +108,7 @@ class FileSource:
         self.cap = cv2.VideoCapture(path)
         if not self.cap.isOpened():
             raise SystemExit(f"Can't open {path}")
-        self.delay = 0.0  # run as fast as possible when testing
+        self.ae_changed_at = -1e9
 
     def read(self):
         ok, frame = self.cap.read()
@@ -135,6 +137,7 @@ class Zone:
         self.cfg = cfg
         self.title = cfg.get("title", name)
         self.message = cfg.get("message", f"Activity in {name}")
+        self.alert = bool(cfg.get("alert", True))  # False = only used by [sequences]
         h, w = frame_shape[:2]
 
         pts = np.array([[x * w, y * h] for x, y in cfg["polygon"]], dtype=np.float32)
@@ -160,22 +163,25 @@ class Zone:
 
         history_s = float(cfg.get("history_s", 60))
         self.mode = cfg.get("mode", "motion")
-        if self.mode == "motion":
-            # MOG2: great at moving things, but absorbs stopped objects in ~a minute.
-            self.bg = cv2.createBackgroundSubtractorMOG2(
-                history=max(10, int(history_s * fps)),
-                varThreshold=float(cfg.get("sensitivity", 25)),
-                detectShadows=True,
-            )
-        elif self.mode == "presence":
+        if self.mode not in ("motion", "presence"):
+            raise SystemExit(f"zone {name}: mode must be 'motion' or 'presence'")
+        # Every zone gets a MOG2 motion model. Presence zones use it only to
+        # check that something actually *arrived* before a dwell can start.
+        self.bg = cv2.createBackgroundSubtractorMOG2(
+            history=max(10, int((history_s if self.mode == "motion" else 30) * fps)),
+            varThreshold=float(cfg.get("motion_sensitivity", cfg.get("sensitivity", 25))
+                               if self.mode == "motion" else cfg.get("motion_sensitivity", 25)),
+            detectShadows=True,
+        )
+        if self.mode == "presence":
             # Reference image: follows lighting quickly where the zone looks normal,
             # but only absorbs an object that has sat there for ~history_s.
             self.ref = None
             self.diff_thresh = float(cfg.get("sensitivity", 20))
             self.a_clear = 1.0 / max(1.0, float(cfg.get("adapt_s", 30)) * fps)
             self.a_object = 1.0 / max(1.0, history_s * fps)
-        else:
-            raise SystemExit(f"zone {name}: mode must be 'motion' or 'presence'")
+            self.require_motion = bool(cfg.get("require_motion", True))
+            self.onset_s = float(cfg.get("onset_s", 10))
         self.kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
 
         self.min_area = float(cfg.get("min_area", 0.02))
@@ -183,15 +189,21 @@ class Zone:
         self.trigger_s = float(cfg.get("trigger_s", 1.0))
         self.gap_s = float(cfg.get("gap_s", 2.0))
         self.cooldown_s = float(cfg.get("cooldown_s", 120))
+        self.light_jump = float(cfg.get("light_jump", 0.08))
         self.hours = parse_hours(cfg["hours"]) if cfg.get("hours") else None
         self.days = {DAY_NAMES.index(d.lower()[:3]) for d in cfg.get("days", DAY_NAMES)}
         self.inset = bool(cfg.get("inset", False))
 
         self.active_since = None
         self.last_active = 0.0
-        self.alerted = False
+        self.triggered = False
+        self.last_onset = None      # when the most recent triggering occupancy began
         self.last_alert = -1e9
+        self.last_motion = -1e9
+        self.relearn_until = -1e9
+        self.level = None           # slow running mean brightness of the zone
         self.frac = 0.0
+        self.fg = None
 
     def in_schedule(self, now_dt):
         if now_dt.weekday() not in self.days:
@@ -202,31 +214,70 @@ class Zone:
         a, b = self.hours
         return a <= m < b if a <= b else (m >= a or m < b)  # handles overnight ranges
 
-    def _presence(self, roi):
-        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    def _largest_blob(self, fg):
+        """Fraction of the zone covered by the single largest connected blob.
+        A car is one solid blob; branch shadows, rain and sensor noise are many
+        small fragments that no longer add up to a false trigger."""
+        fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, self.kernel)
+        fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, self.kernel, iterations=2)
+        fg = cv2.bitwise_and(fg, self.mask)
+        n, _, stats, _ = cv2.connectedComponentsWithStats(fg, connectivity=8)
+        biggest = int(stats[1:, cv2.CC_STAT_AREA].max()) if n > 1 else 0
+        return biggest / self.mask_px, fg
+
+    def _presence(self, gray):
         if self.ref is None:
             self.ref = gray.copy()
-        delta = gray - self.ref
-        delta -= np.median(delta)  # cancel whole-zone brightness shifts (clouds, dusk)
-        is_obj = np.abs(delta) > self.diff_thresh
+        # Gain-normalize to the reference (handles exposure steps and clouds,
+        # which scale brightness rather than offset it).
+        g = gray * (float(np.median(self.ref)) / max(float(np.median(gray)), 1.0))
+        is_obj = np.abs(g - self.ref) > self.diff_thresh
         alpha = np.where(is_obj, self.a_object, self.a_clear).astype(np.float32)
-        self.ref += alpha * (gray - self.ref)
+        self.ref += alpha * (g - self.ref)
         return is_obj.astype(np.uint8) * 255
 
-    def update(self, frame, now, learning):
+    def update(self, frame, now, relearn=False):
+        """Returns True once per occupancy, when the zone has been active for
+        trigger_s. Cooldowns and schedules are applied by the caller."""
         x0, y0, x1, y1 = self.crop
         roi = frame[y0:y1, x0:x1]
         if self.scale < 1.0:
             roi = cv2.resize(roi, self.size, interpolation=cv2.INTER_AREA)
-        roi = cv2.GaussianBlur(roi, (5, 5), 0)  # softens screen-mesh haze and sensor noise
+        roi = cv2.GaussianBlur(roi, (5, 5), 0)  # softens haze and sensor noise
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY).astype(np.float32)
+
+        # Lighting guard. The zone's MEDIAN brightness barely moves when a car
+        # covers part of it, but jumps when the whole zone changes (sun out,
+        # cloud, exposure step, room light reflecting off the glass). A jump
+        # means "relearn quickly", not "something moved".
+        med = max(float(np.median(gray[self.mask > 0])), 2.0)
+        if self.level is None:
+            self.level = med
+        if abs(med - self.level) / max(self.level, 2.0) > self.light_jump:
+            self.relearn_until = now + 2.0
+        self.level += 0.05 * (med - self.level)
+        relearn = relearn or now < self.relearn_until
+
+        # Gain-normalize before the motion model so gradual, uniform brightness
+        # drift (clouds) cancels out. Gain is limited so night noise isn't blown up.
+        gain = min(2.0, max(0.5, 110.0 / med))
+        roi_n = cv2.convertScaleAbs(roi, alpha=gain)
+        motion = self.bg.apply(roi_n, learningRate=0.3 if relearn else -1)
+        motion = cv2.threshold(motion, 200, 255, cv2.THRESH_BINARY)[1]  # drop shadows (127)
+        motion_frac, motion_fg = self._largest_blob(motion)
+
         if self.mode == "motion":
-            fg = self.bg.apply(roi, learningRate=-1 if learning else 0)
-            fg = cv2.threshold(fg, 200, 255, cv2.THRESH_BINARY)[1]  # drop shadows (127)
+            self.frac, self.fg = (0.0, motion_fg) if relearn else (motion_frac, motion_fg)
         else:
-            fg = self._presence(roi)
-        fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, self.kernel)
-        fg = cv2.bitwise_and(fg, self.mask)
-        self.frac = np.count_nonzero(fg) / self.mask_px
+            pres = self._presence(gray)
+            if not relearn and motion_frac >= self.min_area * 0.5:
+                self.last_motion = now
+            self.frac, self.fg = self._largest_blob(pres)
+            # A dwell may only *start* if something moved in shortly before.
+            # Slow shadow creep and lingering lighting changes never do.
+            if (self.active_since is None and self.require_motion
+                    and now - self.last_motion > self.onset_s):
+                self.frac = 0.0
 
         active = self.min_area <= self.frac <= self.max_area
         if active:
@@ -235,31 +286,63 @@ class Zone:
                 self.active_since = now
         elif self.active_since is not None and now - self.last_active > self.gap_s:
             self.active_since = None
-            self.alerted = False
+            self.triggered = False
 
-        return (
-            self.active_since is not None
-            and not self.alerted
-            and now - self.active_since >= self.trigger_s
-            and now - self.last_alert >= self.cooldown_s
-        )
+        if (self.active_since is not None and not self.triggered
+                and now - self.active_since >= self.trigger_s):
+            self.triggered = True
+            self.last_onset = self.active_since
+            return True
+        return False
+
+
+class Sequence:
+    """Fires when zone `first` starts activity and then zone `then` starts
+    within within_s seconds: e.g. gate -> lot = arriving, lot -> gate = leaving."""
+
+    def __init__(self, name, cfg, zones_by_name):
+        self.name = name
+        self.title = cfg.get("title", name)
+        self.message = cfg.get("message", name)
+        try:
+            self.first = zones_by_name[cfg["first"]]
+            self.then = zones_by_name[cfg["then"]]
+        except KeyError as e:
+            raise SystemExit(f"sequence {name}: unknown zone {e}")
+        self.within_s = float(cfg.get("within_s", 15))
+        self.cooldown_s = float(cfg.get("cooldown_s", 60))
+        self.last_alert = -1e9
+        self.used_onset = None
+
+    def check(self, now):
+        a, b = self.first.last_onset, self.then.last_onset
+        if a is None or b is None or b == self.used_onset:
+            return False
+        if not (0 < b - a <= self.within_s) or now - b > self.within_s:
+            return False
+        self.used_onset = b
+        if now - self.last_alert < self.cooldown_s:
+            return False
+        self.last_alert = now
+        return True
 
 
 # --------------------------------------------------------------------------
 # Snapshots + notifications
 # --------------------------------------------------------------------------
-def draw_zones(frame, zones, highlight=None):
+def draw_zones(frame, zones, highlight=()):
     img = frame.copy()
     for z in zones:
-        color = (0, 0, 255) if z is highlight else (0, 200, 255)
+        color = (0, 0, 255) if z in highlight else (0, 200, 255)
         cv2.polylines(img, [z.poly_full], True, color, 2)
         cv2.putText(img, z.name, tuple(int(v) for v in z.poly_full[0]),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
     return img
 
 
-def make_snapshot(frame, zones, zone):
-    img = draw_zones(frame, zones, highlight=zone)
+def make_snapshot(frame, zones, hot):
+    img = draw_zones(frame, zones, highlight=hot)
+    zone = hot[-1]
     if zone.inset:  # paste an enlarged crop of a distant zone in the top-right corner
         x0, y0, x1, y1 = zone.crop
         crop = frame[y0:y1, x0:x1]
@@ -277,10 +360,16 @@ def make_snapshot(frame, zones, zone):
     return img
 
 
-def save_snapshot(img, out_dir, zone_name):
+def save_snapshot(img, out_dir, name, masks=()):
     out_dir.mkdir(parents=True, exist_ok=True)
-    path = out_dir / f"{dt.datetime.now():%Y%m%d-%H%M%S}-{zone_name}.jpg"
+    stem = f"{dt.datetime.now():%Y%m%d-%H%M%S}-{name}"
+    path = out_dir / f"{stem}.jpg"
     cv2.imwrite(str(path), img, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    # What the detector saw: white = changed pixels. Send these along with a
+    # false alert and it's obvious what tripped it.
+    for z in masks:
+        if z.fg is not None:
+            cv2.imwrite(str(out_dir / f"{stem}-mask-{z.name}.png"), z.fg)
     return path
 
 
@@ -288,7 +377,7 @@ def prune_snapshots(out_dir, keep_days):
     if not out_dir.exists():
         return
     cutoff = time.time() - keep_days * 86400
-    for p in out_dir.glob("*.jpg"):
+    for p in list(out_dir.glob("*.jpg")) + list(out_dir.glob("*.png")):
         if p.stat().st_mtime < cutoff:
             p.unlink(missing_ok=True)
 
@@ -339,6 +428,7 @@ def main():
     out_dir = Path(cfg.get("storage", {}).get("dir", "snapshots")).expanduser()
     keep_days = float(cfg.get("storage", {}).get("keep_days", 14))
     warmup_s = float(cfg.get("detect", {}).get("warmup_s", 30))
+    save_masks = bool(cfg.get("storage", {}).get("save_masks", True))
 
     if args.test_notify:
         notify(ntfy_cfg, "WindowWatch test", "Notifications are working.")
@@ -352,6 +442,9 @@ def main():
              for name, zc in cfg.get("zones", {}).items() if zc.get("enabled", True)]
     if not zones:
         raise SystemExit("No zones in config - draw some with tools/zones.html")
+    by_name = {z.name: z for z in zones}
+    seqs = [Sequence(name, sc, by_name)
+            for name, sc in cfg.get("sequences", {}).items() if sc.get("enabled", True)]
 
     if args.snapshot:
         cv2.imwrite(args.snapshot, draw_zones(frame, zones))
@@ -359,7 +452,17 @@ def main():
         src.close()
         return
 
-    log.info("Watching %d zone(s): %s", len(zones), ", ".join(z.name for z in zones))
+    log.info("Watching zones: %s; sequences: %s", ", ".join(z.name for z in zones),
+             ", ".join(f"{q.name} ({q.first.name}->{q.then.name})" for q in seqs) or "none")
+
+    def send(title, message, hot, name):
+        img = make_snapshot(frame, zones, hot)
+        path = save_snapshot(img, out_dir, name, hot if save_masks else ())
+        log.info("ALERT %s (%s) -> %s", name,
+                 ", ".join(f"{z.name}={z.frac:.3f}" for z in hot), path)
+        if not args.no_notify:
+            ok, jpg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 70])
+            notify(ntfy_cfg, title, message, jpg.tobytes() if ok else None)
     start = time.monotonic()
     period = 1.0 / fps
     last_prune = 0.0
@@ -377,20 +480,26 @@ def main():
             now_dt = dt.datetime.now()
             warming = now - start < warmup_s
 
+            ae_step = time.monotonic() - src.ae_changed_at < 1.5
+            fired = []
             for z in zones:
-                fire = z.update(frame, now, learning=True)
+                if z.update(frame, now, relearn=ae_step):
+                    fired.append(z)
                 if args.debug:
-                    log.debug("%-10s frac=%.3f active_for=%s", z.name, z.frac,
-                              f"{now - z.active_since:.1f}s" if z.active_since else "-")
-                if fire and not warming and z.in_schedule(now_dt):
-                    z.alerted = True
-                    z.last_alert = now
-                    img = make_snapshot(frame, zones, z)
-                    path = save_snapshot(img, out_dir, z.name)
-                    log.info("ALERT %s (frac=%.3f) -> %s", z.name, z.frac, path)
-                    if not args.no_notify:
-                        ok, jpg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 70])
-                        notify(ntfy_cfg, z.title, z.message, jpg.tobytes() if ok else None)
+                    log.debug("%-10s frac=%.3f active_for=%s%s", z.name, z.frac,
+                              f"{now - z.active_since:.1f}s" if z.active_since else "-",
+                              " (relearning)" if now < z.relearn_until or ae_step else "")
+
+            if not warming:
+                for z in fired:
+                    if (z.alert and z.in_schedule(now_dt)
+                            and now - z.last_alert >= z.cooldown_s):
+                        z.last_alert = now
+                        send(z.title, z.message, [z], z.name)
+                if fired:
+                    for q in seqs:
+                        if q.check(now):
+                            send(q.title, q.message, [q.first, q.then], q.name)
 
             if now - last_prune > 3600:
                 prune_snapshots(out_dir, keep_days)

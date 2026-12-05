@@ -2,7 +2,7 @@
 
 Phone alerts from a Raspberry Pi Zero 2 W camera sitting in an upstairs window:
 
-- **Car pulling in**: movement in the parking aisle in front of your spots.
+- **Car arriving / Car leaving**: two zones along the aisle, `gate` (where cars enter the lot) and `lot` (in front of the spots). Gate then lot = arriving; lot then gate = leaving.
 - **Mail's here**: something stays at the distant mailbox cluster for 40+ seconds during delivery hours. A neighbor grabbing mail takes ~30 seconds; the carrier filling every box takes longer, so dwell time tells them apart.
 
 Each alert comes with a snapshot (mailbox alerts include a zoomed inset) via [ntfy](https://ntfy.sh). No accounts or cloud services are needed.
@@ -11,7 +11,7 @@ Each alert comes with a snapshot (mailbox alerts include a zoomed inset) via [nt
 
 - Raspberry Pi Zero 2 W, 5V 2.5A supply in the **PWR IN** port
 - OV5647 camera (v1.3-style) on a Zero ribbon cable (22-pin end into the Pi, contacts facing the board)
-- Lens pressed against the window **screen**, with a ring of black foam or tape around it to block reflections from the room
+- Lens flat against the glass, inside a **black shroud** (foam, card or tape, a few cm around the lens) so room lights can't reflect off the window into it
 
 ## Setup
 
@@ -58,11 +58,19 @@ python3 windowwatch.py --debug --no-notify
 
 | Symptom | Change |
 |---|---|
-| Arrival alerts from wind, rain or headlight sweeps | Raise `min_area` or `trigger_s` on `arrival`, or tighten its polygon to the pavement |
-| Missed arrivals | Lower `min_area` or `sensitivity` |
+| Arriving and leaving are swapped | Swap `first`/`then` in both `[sequences]` |
+| Missed cars | Lower `min_area` on `gate`/`lot`, or raise `within_s` |
+| Alerts when nothing's there | Check the `-mask-*.png` saved next to the snapshot: white is what tripped it. Raise `min_area`, or lower `light_jump` if it was a lighting change |
 | Mail alert when a neighbor chats at the boxes | Raise `trigger_s` on `mailbox` |
 | Missed mail | Lower `min_area`, widen `gap_s`, or check `hours`/`days` |
 | Too many repeats | Raise `cooldown_s` |
+
+### How false alerts are filtered
+
+- **Largest blob, not total change.** `min_area` is the size of the single biggest changed region. A car is one solid blob; branch shadows, rain and sensor noise are lots of small fragments.
+- **Lighting guard.** When a zone's median brightness jumps by more than `light_jump` (sun out, cloud, exposure step, a room light reflecting off the glass), the zone relearns for 2 s instead of reporting motion. Motion zones are also brightness-normalized, so gradual cloud drift cancels out.
+- **Mail needs an arrival.** With `require_motion`, a mailbox dwell can only start if something moved in within `onset_s`. Slow shadow creep never counts.
+- **Masks.** Every alert saves `...-mask-<zone>.png` next to the snapshot (`save_masks`), showing exactly what the detector saw.
 
 ### Zone modes
 
