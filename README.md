@@ -5,7 +5,7 @@ Phone alerts from a Raspberry Pi Zero 2 W camera sitting in an upstairs window:
 - **Car arriving / Car leaving**: two zones along the aisle, `gate` (where cars enter the lot) and `lot` (in front of the spots). Gate then lot = arriving; lot then gate = leaving.
 - **Mail's here**: something stays at the distant mailbox cluster for 40+ seconds during delivery hours. A neighbor grabbing mail takes ~30 seconds; the carrier filling every box takes longer, so dwell time tells them apart.
 
-Each alert comes with a snapshot (mailbox alerts include a zoomed inset) via [ntfy](https://ntfy.sh). No accounts or cloud services are needed.
+Each alert comes with a snapshot (mailbox alerts include a zoomed inset) via [ntfy](https://ntfy.sh). No accounts or cloud services are needed. Alerts can also go to an MQTT broker, where Home Assistant picks them up automatically (see [MQTT and Home Assistant](#mqtt-and-home-assistant)).
 
 ## Hardware
 
@@ -46,6 +46,39 @@ Each alert comes with a snapshot (mailbox alerts include a zoomed inset) via [nt
    sudo systemctl start windowwatch
    journalctl -u windowwatch -f
    ```
+
+## MQTT and Home Assistant
+
+Optional. Add an `[mqtt]` section to `config.toml` (the commented template is in `config.example.toml`):
+
+```toml
+[mqtt]
+host = "192.168.0.167"
+username = "jo"
+password = "your-mqtt-password"
+```
+
+Install the client library if you set up before this existed (`install.sh` now includes it), then test and restart:
+
+```
+sudo apt install python3-paho-mqtt
+python3 windowwatch.py --test-mqtt
+sudo systemctl restart windowwatch
+```
+
+With Home Assistant's MQTT integration connected to the same broker, a **WindowWatch** device appears on its own under Settings → Devices & Services → MQTT, with:
+
+- one binary sensor per alert (**Car arriving**, **Car leaving**, **Mail's here**) that turns on when the alert fires and off again after `off_delay_s`
+- a **Last alert** camera showing the most recent snapshot
+
+| Topic | Payload |
+|---|---|
+| `windowwatch/status` | `online` / `offline` (retained; `offline` is the last will) |
+| `windowwatch/<alert>/state` | `ON` when that alert fires |
+| `windowwatch/event` | JSON: `name`, `title`, `message`, `time`, `zones` (detected fraction per zone) |
+| `windowwatch/snapshot` | JPEG of the latest alert (retained) |
+
+ntfy and MQTT work independently: keep both, or remove `[ntfy]` to use only MQTT. `--no-notify` silences both.
 
 ## Tuning
 

@@ -6,12 +6,17 @@ model. A zone "triggers" when enough of it differs from the background for
 trigger_s seconds (with gaps shorter than gap_s forgiven). Short trigger_s ==
 motion alert (cars pulling in); long trigger_s + long history == dwell alert
 (mail carrier parked at the cluster box for minutes).
+
+Alerts go to ntfy (phone push) and/or an MQTT broker; with MQTT, Home Assistant
+discovers each alert as a binary sensor plus a "last alert" camera image.
 """
 import argparse
 import datetime as dt
+import json
 import logging
 import os
 import sys
+import threading
 import time
 import tomllib
 import urllib.request
@@ -403,6 +408,116 @@ def notify(ntfy_cfg, title, message, jpeg_bytes=None):
         log.warning("ntfy failed: %s", e)
 
 
+class MqttPublisher:
+    """Publishes alerts to an MQTT broker, with Home Assistant discovery.
+
+    Topics (base_topic defaults to "windowwatch"):
+      windowwatch/status          online / offline (retained, offline via last will)
+      windowwatch/<alert>/state   "ON" when that alert fires (HA turns it off after off_delay_s)
+      windowwatch/event           JSON for every alert, for Node-RED or anything else
+      windowwatch/snapshot        JPEG of the latest alert (retained)
+    """
+
+    def __init__(self, cfg, alerts, discovery=True):
+        try:
+            import paho.mqtt.client as mqtt
+        except ImportError:
+            raise SystemExit("[mqtt] is configured but paho-mqtt isn't installed: "
+                             "sudo apt install python3-paho-mqtt")
+        self.base = cfg.get("base_topic", "windowwatch").strip("/")
+        self.prefix = cfg.get("discovery_prefix", "homeassistant").strip("/")
+        self.node = cfg.get("node_id", "windowwatch")
+        self.discovery = discovery and bool(cfg.get("discovery", True))
+        self.send_snapshot = bool(cfg.get("send_snapshot", True))
+        self.off_delay = int(cfg.get("off_delay_s", 60))
+        self.alerts = alerts  # [(name, title), ...]
+        self.status = f"{self.base}/status"
+        self.connected = threading.Event()
+        self.closing = False
+
+        client_id = f"{self.node}-{os.getpid()}"
+        try:
+            self.c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=client_id)
+        except AttributeError:  # paho-mqtt 1.x (older Raspberry Pi OS)
+            self.c = mqtt.Client(client_id=client_id)
+        if cfg.get("username"):
+            self.c.username_pw_set(cfg["username"], cfg.get("password"))
+        self.c.will_set(self.status, "offline", qos=1, retain=True)
+        self.c.on_connect = self._on_connect
+        self.c.on_disconnect = self._on_disconnect
+        self.c.on_message = self._on_message
+        self.c.reconnect_delay_set(1, 60)
+        host, port = cfg.get("host", "localhost"), int(cfg.get("port", 1883))
+        log.info("MQTT: connecting to %s:%d", host, port)
+        # Async connect + background loop: a missing broker never blocks or
+        # kills the watcher, and paho keeps retrying on its own.
+        self.c.connect_async(host, port, keepalive=60)
+        self.c.loop_start()
+
+    def _on_connect(self, client, userdata, flags, rc, *extra):
+        failed = rc.is_failure if hasattr(rc, "is_failure") else rc != 0
+        if failed:
+            log.warning("MQTT: connect refused (%s) - check username/password", rc)
+            return
+        log.info("MQTT: connected")
+        client.publish(self.status, "online", qos=1, retain=True)
+        if self.discovery:
+            client.subscribe(f"{self.prefix}/status")  # HA restarted -> resend discovery
+            self._publish_discovery()
+        self.connected.set()
+
+    def _on_disconnect(self, client, userdata, *args):
+        if self.connected.is_set() and not self.closing:
+            log.warning("MQTT: disconnected, will retry")
+        self.connected.clear()
+
+    def _on_message(self, client, userdata, msg):
+        if msg.topic == f"{self.prefix}/status" and msg.payload == b"online":
+            self._publish_discovery()
+
+    def _publish_discovery(self):
+        device = {"identifiers": [self.node], "name": "WindowWatch",
+                  "model": "Pi camera window watcher", "manufacturer": "WindowWatch"}
+        for name, title in self.alerts:
+            cfg = {
+                "name": title,
+                "unique_id": f"{self.node}_{name}",
+                "state_topic": f"{self.base}/{name}/state",
+                "payload_on": "ON",
+                "payload_off": "OFF",
+                "off_delay": self.off_delay,
+                "availability_topic": self.status,
+                "device": device,
+            }
+            self.c.publish(f"{self.prefix}/binary_sensor/{self.node}/{name}/config",
+                           json.dumps(cfg), qos=1, retain=True)
+        if self.send_snapshot:
+            cfg = {"name": "Last alert", "unique_id": f"{self.node}_snapshot",
+                   "topic": f"{self.base}/snapshot", "availability_topic": self.status,
+                   "device": device}
+            self.c.publish(f"{self.prefix}/camera/{self.node}/snapshot/config",
+                           json.dumps(cfg), qos=1, retain=True)
+        log.info("MQTT: sent Home Assistant discovery for %d alert(s)", len(self.alerts))
+
+    def publish_alert(self, name, title, message, fracs, jpeg_bytes=None):
+        event = {"name": name, "title": title, "message": message,
+                 "time": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+                 "zones": {k: round(v, 3) for k, v in fracs.items()}}
+        # QoS 1: if the broker is briefly unreachable, paho resends on reconnect.
+        self.c.publish(f"{self.base}/{name}/state", "ON", qos=1)
+        self.c.publish(f"{self.base}/event", json.dumps(event), qos=1)
+        if self.send_snapshot and jpeg_bytes:
+            self.c.publish(f"{self.base}/snapshot", jpeg_bytes, qos=1, retain=True)
+        log.info("MQTT: %s%s", name, "" if self.connected.is_set() else " (queued, not connected)")
+
+    def close(self):
+        self.closing = True
+        if self.connected.is_set():
+            self.c.publish(self.status, "offline", qos=1, retain=True).wait_for_publish(3)
+        self.c.loop_stop()
+        self.c.disconnect()
+
+
 # --------------------------------------------------------------------------
 # Main
 # --------------------------------------------------------------------------
@@ -413,6 +528,7 @@ def main():
     ap.add_argument("--snapshot", metavar="OUT.jpg",
                     help="save one frame with zones drawn on it, then exit")
     ap.add_argument("--test-notify", action="store_true", help="send a test ntfy alert and exit")
+    ap.add_argument("--test-mqtt", action="store_true", help="send a test MQTT event and exit")
     ap.add_argument("--debug", action="store_true", help="log each zone's changed fraction")
     ap.add_argument("--no-notify", action="store_true", help="detect and save, but don't send")
     args = ap.parse_args()
@@ -424,14 +540,33 @@ def main():
     cfg = tomllib.loads(Path(args.config).read_text())
     cam_cfg = cfg.get("camera", {})
     fps = float(cam_cfg.get("fps", 4))
-    ntfy_cfg = cfg["ntfy"]
+    ntfy_cfg = cfg.get("ntfy")
+    mqtt_cfg = cfg.get("mqtt")
+    if not ntfy_cfg and not mqtt_cfg:
+        raise SystemExit("Config needs an [ntfy] section, an [mqtt] section, or both")
     out_dir = Path(cfg.get("storage", {}).get("dir", "snapshots")).expanduser()
     keep_days = float(cfg.get("storage", {}).get("keep_days", 14))
     warmup_s = float(cfg.get("detect", {}).get("warmup_s", 30))
     save_masks = bool(cfg.get("storage", {}).get("save_masks", True))
 
     if args.test_notify:
+        if not ntfy_cfg:
+            raise SystemExit("No [ntfy] section in the config")
         notify(ntfy_cfg, "WindowWatch test", "Notifications are working.")
+        return
+
+    if args.test_mqtt:
+        if not mqtt_cfg:
+            raise SystemExit("No [mqtt] section in the config")
+        mq = MqttPublisher(mqtt_cfg, [], discovery=False)
+        if not mq.connected.wait(10):
+            mq.close()
+            raise SystemExit("MQTT: couldn't connect within 10 s - check host/port/login")
+        mq.publish_alert("test", "WindowWatch test", "MQTT is working.", {})
+        time.sleep(1)
+        mq.close()
+        log.info("Sent. Watch it with: mosquitto_sub -h <broker> -u <user> -P <pass> -t '%s/#' -v",
+                 mq.base)
         return
 
     src = FileSource(args.source, fps) if args.source else PiCameraSource(cam_cfg)
@@ -452,6 +587,11 @@ def main():
         src.close()
         return
 
+    mq = None
+    if mqtt_cfg and not args.no_notify:
+        mq = MqttPublisher(mqtt_cfg, [(z.name, z.title) for z in zones if z.alert]
+                           + [(q.name, q.title) for q in seqs])
+
     log.info("Watching zones: %s; sequences: %s", ", ".join(z.name for z in zones),
              ", ".join(f"{q.name} ({q.first.name}->{q.then.name})" for q in seqs) or "none")
 
@@ -460,9 +600,14 @@ def main():
         path = save_snapshot(img, out_dir, name, hot if save_masks else ())
         log.info("ALERT %s (%s) -> %s", name,
                  ", ".join(f"{z.name}={z.frac:.3f}" for z in hot), path)
-        if not args.no_notify:
-            ok, jpg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 70])
-            notify(ntfy_cfg, title, message, jpg.tobytes() if ok else None)
+        if args.no_notify:
+            return
+        ok, jpg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 70])
+        jpeg = jpg.tobytes() if ok else None
+        if ntfy_cfg:
+            notify(ntfy_cfg, title, message, jpeg)
+        if mq:
+            mq.publish_alert(name, title, message, {z.name: z.frac for z in hot}, jpeg)
     start = time.monotonic()
     period = 1.0 / fps
     last_prune = 0.0
@@ -511,6 +656,8 @@ def main():
         pass
     finally:
         src.close()
+        if mq:
+            mq.close()
 
 
 if __name__ == "__main__":
