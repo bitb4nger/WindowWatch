@@ -5,7 +5,7 @@ set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 
 sudo apt update
-sudo apt install -y python3-picamera2 python3-opencv python3-numpy
+sudo apt install -y python3-picamera2 python3-opencv python3-numpy python3-paho-mqtt
 
 if [ ! -f "$DIR/config.toml" ]; then
   cp "$DIR/config.example.toml" "$DIR/config.toml"

@@ -26,6 +26,21 @@ topic = "ww-CHANGE-ME-to-something-random"
 priority = 4               # 1-5; 4 = high (sound + popup)
 # token = "tk_..."         # only if you use a private/self-hosted ntfy server
 
+# MQTT (optional): send alerts to a broker such as Mosquitto. Home Assistant
+# auto-discovers each alert as a binary sensor (on for off_delay_s after it
+# fires) plus a "Last alert" camera showing the latest snapshot. You can use
+# ntfy, MQTT or both; delete or comment out a section to turn it off.
+# [mqtt]
+# host = "192.168.0.167"     # the broker (your homelab box)
+# port = 1883
+# username = "jo"
+# password = "your-mqtt-password"
+# base_topic = "windowwatch"
+# discovery = true           # Home Assistant MQTT discovery
+# discovery_prefix = "homeassistant"
+# send_snapshot = true       # retained JPEG of the latest alert
+# off_delay_s = 60
+
 [storage]
 dir = "~/windowwatch/snapshots"
 keep_days = 14
